@@ -1,0 +1,4 @@
+data/puzzles.json
+data/corpora
+__pycache__
+*.pyc
