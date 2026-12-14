@@ -5,7 +5,7 @@ Pipeline:
   1. read the existing bank out of the HTML (data/puzzles.json)
   2. overlay the curated prompt sets in tools/curated/*.py  (same id = replace)
   3. drop scraped junk, near-duplicate and cross-prompt answers
-  4. de-duplicate within each prompt, cap every prompt at 300 answers
+  4. de-duplicate within each prompt, cap every prompt at 1000 answers
   5. write the bank back into the HTML as a single `var Ze=[...]`
 
 Usage:  python3 tools/build_bank.py [--dry-run]
@@ -27,7 +27,7 @@ DATA = os.path.join(ROOT, "data", "puzzles.json")
 
 TIERS = ["plankton", "tooclever", "schooler", "rare", "deepcut", "krillion"]
 KEYS = ["P", "T", "S", "R", "D", "K"]
-CAP = 300
+CAP = 1000
 
 # Old prompt ids superseded by the curated set.
 RETIRED = {
@@ -151,6 +151,36 @@ def main():
                     have.add(norm(item))
                     by_id[pid]["answers"].append({"answer": item, "tier": extra.get("tier", "deepcut")})
 
+    # extra answers (bulk): {id: {"text": ..., "answers": [{"answer":..., "tier":...}, ...]}}
+    # Can also introduce new questions (when "text" is provided).
+    extra_hand_ids = set()
+    extra_path = os.path.join(ROOT, "data", "extra_answers.json")
+    if os.path.exists(extra_path):
+        extra = json.load(open(extra_path, encoding="utf-8"))
+        for pid, payload in extra.items():
+            extra_hand_ids.add(pid)
+            if pid not in by_id:
+                text_val = payload.get("text")
+                if not text_val:
+                    continue
+                by_id[pid] = {"id": pid, "text": text_val, "answers": []}
+                order.append(pid)
+            have = {norm(a["answer"]) for a in by_id[pid]["answers"]}
+            for item in payload.get("answers", []):
+                if isinstance(item, str):
+                    ans, tier, aliases = item, payload.get("tier", "deepcut"), []
+                else:
+                    ans = item.get("answer", "")
+                    tier = item.get("tier", payload.get("tier", "deepcut"))
+                    aliases = item.get("aliases", [])
+                if not ans or norm(ans) in have:
+                    continue
+                have.add(norm(ans))
+                rec = {"answer": ans, "tier": tier}
+                if aliases:
+                    rec["aliases"] = aliases
+                by_id[pid]["answers"].append(rec)
+
     for pid, (text, items, tier) in FILLER.items():
         if pid in by_id:
             by_id[pid]["text"] = text
@@ -216,7 +246,7 @@ def main():
         for a in by_id[pid]["answers"]:
             seen.setdefault(norm(a["answer"]), set()).add(pid)
     cross = {k for k, v in seen.items() if len(v) >= 3}
-    curated_ids = {pid for pid, _, _ in CURATED}
+    curated_ids = {pid for pid, _, _ in CURATED} | extra_hand_ids
 
     cleaned = []
     removed = 0
@@ -252,16 +282,33 @@ def main():
                 a["aliases"] = [x for x in a["aliases"] if norm(x) != norm(a["answer"])]
 
         # ---- 4. cap -------------------------------------------------
-        capped, spent = [], 0
-        for tier in TIERS:
-            tier_answers = [a for a in out if a["tier"] == tier]
-            room = CAP - spent
-            if room <= 0:
-                removed += len(tier_answers)
-                continue
-            capped.extend(tier_answers[:room])
-            spent += len(tier_answers[:room])
-            removed += max(0, len(tier_answers) - room)
+        if len(out) <= CAP:
+            capped = out
+        else:
+            # Distribute the cap proportionally across tiers so rarities survive.
+            tier_lists = {t: [a for a in out if a["tier"] == t] for t in TIERS}
+            total_avail = len(out)
+            budgets = {}
+            for t in TIERS:
+                share = len(tier_lists[t]) / total_avail if total_avail else 0
+                budgets[t] = int(round(CAP * share))
+            diff = CAP - sum(budgets.values())
+            tier_by_size = sorted(TIERS, key=lambda t: len(tier_lists[t]), reverse=True)
+            guard = 0
+            while diff != 0 and guard < 5000:
+                t = tier_by_size[guard % len(tier_by_size)]
+                if diff > 0 and budgets[t] < len(tier_lists[t]):
+                    budgets[t] += 1
+                    diff -= 1
+                elif diff < 0 and budgets[t] > 0:
+                    budgets[t] -= 1
+                    diff += 1
+                guard += 1
+            capped = []
+            for t in TIERS:
+                take = tier_lists[t][:budgets[t]]
+                capped.extend(take)
+                removed += len(tier_lists[t]) - len(take)
         cleaned.append({"id": pid, "text": prompts["text"], "answers": capped})
 
     total = sum(len(p["answers"]) for p in cleaned)
@@ -288,17 +335,21 @@ def main():
     js = render_js(cleaned)
     src = open(HTML, encoding="utf-8").read()
     start = src.index('var Ze=[')
-    end_marker = 'var ua=['
-    agg = src.index('var ae=[', start)
-    end = src.index(';', src.index(']', agg)) + 1
-    if end_marker not in src[start:end]:
-        raise SystemExit("unexpected bank layout")
+    # Current HTML layout: var Ze=[...];var ae=Ze;function Ra(...
+    # (Older builds used var ae=[...] and a var ua=[ marker; support both.)
+    marker_ae_assign = '];var ae=Ze;'
+    marker_ae_array = 'var ae=['
+    if marker_ae_assign in src[start:start + len(js) + 5000000]:
+        # find the actual end of the Ze array
+        end = src.index(marker_ae_assign, start) + len(marker_ae_assign)
+    else:
+        agg = src.index(marker_ae_array, start)
+        end = src.index(';', src.index(']', agg)) + 1
     new = js
     src = src[:start] + new + src[end:]
     src = update_strings(src, len(cleaned), total)
     open(HTML, "w", encoding="utf-8").write(src)
     json.dump(cleaned, open(DATA, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
-    open(DATA, "w", encoding="utf-8").write(json.dumps(cleaned, indent=1, ensure_ascii=False) + "\n")
     print("written", HTML)
 
 
